@@ -4,6 +4,8 @@ import plotly.express as px
 import plotly.graph_objects as go
 import analytics as a
 from html import escape
+from custom_data import read_upload
+import numpy as np
 
 st.set_page_config(page_title='GrowthPulse | Growth Intelligence',layout='wide',initial_sidebar_state='collapsed')
 st.markdown("""<style>
@@ -31,9 +33,28 @@ div[data-testid="stRadio"] [role="radiogroup"] {gap:8px;flex-wrap:wrap;}
 </style>""",unsafe_allow_html=True)
 @st.cache_data
 def data(): return a.load()
-d=data()
+st.markdown("""<div class="gp-hero"><div><div class="gp-kicker">Growth intelligence / Commerce analytics</div><div class="gp-brand">GrowthPulse<span style="color:#efb9ce">.</span></div><div class="gp-sub">Acquisition, retention and regional growth decisions</div></div></div>""",unsafe_allow_html=True)
+source=st.radio('Data workspace',['Explore demo','Upload your own CSV'],horizontal=True)
+custom=source=='Upload your own CSV'
+if custom:
+    st.warning('Public demo: upload only synthetic or non-confidential, de-identified session data. Files are processed in memory, not intentionally written to disk or shared caches.')
+    st.caption('One row per session; one city per customer; INR financial values; dates YYYY-MM-DD. Funnel flags: True/False or 1/0. The last recorded date is treated as the observation cutoff. First session is derived from the observed history.')
+    with st.expander('CSV template and field requirements'):
+        st.download_button('Download complete example CSV',data().drop(columns=['arm','first_session']).to_csv(index=False),'growthpulse_example.csv','text/csv')
+        st.code('session_id,customer_id,date,city,channel,category,in_stock,view,cart,checkout,purchase,revenue,variable_cost,media_cost',language=None)
+        st.caption('Revenue must be positive only on purchases. Use pseudonymous IDs; include all observed sessions, not just purchases. Custom experiments are disabled.')
+    upload=st.file_uploader('Upload session CSV (up to 15 MB / 100,000 rows)',type=['csv'],key='custom_csv')
+    if upload is None: st.info('Upload a CSV to begin or choose Explore demo.'); st.stop()
+    try:
+        d=read_upload(upload.getvalue())
+    except Exception as exc:
+        st.error(str(exc) if isinstance(exc,ValueError) else 'Could not read CSV. Check file format.'); st.stop()
+    cutoff=d.date.max().normalize()
+    st.success(f'Validated {len(d):,} sessions across {d.customer_id.nunique():,} observed customers.')
+else:
+    d=data(); cutoff=a.CUTOFF
+st.caption(f"{'Uploaded dataset' if custom else 'Synthetic demo'} | {d.date.min():%d %b %Y} – {d.date.max():%d %b %Y} | {d.city.nunique()} markets")
 if not a.validate(d).passed.all(): st.error('Data validation failed.'); st.stop()
-st.markdown("""<div class="gp-hero"><div><div class="gp-kicker">Growth intelligence / Beauty commerce</div><div class="gp-brand">GrowthPulse<span style="color:#efb9ce">.</span></div><div class="gp-sub">Acquisition, retention and regional growth decisions</div></div><div class="gp-period">JAN – DEC 2025<br>Synthetic case study · 5 markets</div></div>""",unsafe_allow_html=True)
 nav={'Overview':'Executive overview','Acquire':'Acquisition & funnel','Retain':'Retention & customer value','Experiment':'Growth experiments','Markets':'Regional & category playbook','Methods':'Methodology'}
 page=nav[st.radio('Workspace',list(nav),horizontal=True,label_visibility='collapsed')]
 st.divider()
@@ -55,8 +76,8 @@ def cityfilter():
     return d[d.city.isin(cities)]
 
 if page=='Executive overview':
-    x=cityfilter(); orders=int(x.purchase.sum()); buyers=a.first_orders(x); v=a.value90(x)
-    tiles([('Sales revenue',f'₹{x.revenue.sum()/100000:,.2f} L','Observed synthetic revenue'),('Purchase conversion',f'{100*x.purchase.mean():.2f}%','Purchases / sessions'),('90-day repeat rate',f'{100*v.repeat.mean():.2f}%','Buyers with complete follow-up'),('Website sessions',f'{len(x):,}','Traffic in selected markets'),('Purchases',f'{orders:,}','Completed sessions'),('Observed buyers',f'{len(buyers):,}','Unique purchasing customers')])
+    x=cityfilter(); orders=int(x.purchase.sum()); buyers=a.first_orders(x); v=a.value90(x,cutoff)
+    tiles([('Sales revenue',f'₹{x.revenue.sum()/100000:,.2f} L','Observed revenue'),('Purchase conversion',f'{100*x.purchase.mean():.2f}%','Purchases / sessions'),('90-day repeat rate',f'{100*v.repeat.mean():.2f}%' if len(v) else 'N/A','Buyers with complete follow-up'),('Website sessions',f'{len(x):,}','Traffic in selected markets'),('Purchases',f'{orders:,}','Completed sessions'),('Observed buyers',f'{len(buyers):,}','Unique purchasing customers')])
     f=a.funnel(x); weakest=f.iloc[1:].sort_values('step_conversion_pct').iloc[0]; i=int(weakest.name); prev=f.loc[i-1,'stage']; loss=100-weakest.step_conversion_pct
     st.markdown(f'<div class="gp-insight"><strong>Growth priority:</strong> {escape(str(prev))} → {escape(str(weakest.stage))} has the largest stage drop-off ({loss:.1f}%). Investigate availability, merchandising and user experience before scaling spend.</div>',unsafe_allow_html=True)
     x=x.assign(month=x.date.dt.to_period('M').astype(str)); trend=x.groupby('month').agg(revenue=('revenue','sum'),orders=('purchase','sum'),sessions=('session_id','size')).reset_index(); trend['conversion_pct']=100*trend.orders/trend.sessions; trend['revenue_lakh']=trend.revenue/100000
@@ -74,34 +95,42 @@ elif page=='Acquisition & funnel':
     x=cityfilter(); channels=st.multiselect('Funnel channels',sorted(x.channel.unique()),default=sorted(x.channel.unique())); z=x[x.channel.isin(channels)]
     if z.empty: st.info('Select channels with sessions.'); st.stop()
     f=a.funnel(z); chart(px.funnel(f,x='sessions',y='stage',title='Funnel by selected market and session channel',color_discrete_sequence=['#865aa7'])); table(f)
-    st.subheader('Acquisition channel economics'); st.caption('All channels in selected markets. First-touch buyers use full customer history; ROAS uses session-channel revenue. Media CAC is spend per first-touch observed buyer, not incremental CAC. Organic CAC/ROAS are not estimated.')
+    st.subheader('Acquisition channel economics'); st.caption('All channels in selected markets. First-touch buyers use the available customer history; ROAS uses session-channel revenue. Media CAC is spend per first-touch observed buyer, not incremental CAC. Organic CAC/ROAS are not estimated.')
     ac=a.acquisition(x); table(ac); chart(px.bar(ac,x='channel',y='conversion_pct',title='Session purchase conversion by channel',color_discrete_sequence=['#865aa7']))
     st.download_button('Download channel analysis',ac.to_csv(index=False),'acquisition.csv','text/csv')
 elif page=='Retention & customer value':
-    x=cityfilter(); matrix,sizes=a.retention(x); v=a.value90(x)
-    metrics([('90-day mature buyers',f'{len(v):,}'),('90-day repeat rate',f'{100*v.repeat.mean():.2f}%'),('90-day contribution / buyer',f'INR {v.contribution.mean():,.2f}')]); st.caption('Observed 90-day contribution value proxy, not predicted lifetime value. Excludes acquisition costs. Only customers with full 90-day follow-up.')
-    st.subheader('Monthly purchase retention cohorts'); st.caption('M0 is the first observed purchase month. M1+ shows unique buyers purchasing in that calendar month as a share of cohort size. Unobserved future periods are blank.')
+    x=cityfilter()
+    if not x.purchase.any(): st.info('No observed purchases in these markets; retention and customer value are unavailable.'); st.stop()
+    matrix,sizes=a.retention(x,cutoff); v=a.value90(x,cutoff)
+    metrics([('90-day mature buyers',f'{len(v):,}'),('90-day repeat rate',f'{100*v.repeat.mean():.2f}%' if len(v) else 'N/A'),('90-day contribution / buyer',f'INR {v.contribution.mean():,.2f}' if len(v) else 'N/A')]); st.caption('Observed 90-day contribution value proxy, not predicted lifetime value. Excludes acquisition costs. Only customers with full 90-day follow-up.')
+    st.subheader('Monthly purchase retention cohorts'); st.caption('M0 is the first observed purchase month. M1+ shows unique buyers purchasing in that calendar month as a share of cohort size. First 12 cohort months are shown; unobserved future periods are blank. The last calendar month may be partial.')
     fig=go.Figure(go.Heatmap(z=matrix.values,x=matrix.columns,y=matrix.index,colorscale='Purples',zmin=0,zmax=100,hoverongaps=False,colorbar=dict(title='%'),hovertemplate='%{y} / %{x}: %{z:.1f}%<extra></extra>')); fig.update_yaxes(autorange='reversed'); chart(fig); st.dataframe(matrix.round(1),use_container_width=True)
     st.caption('Cohort sizes: '+', '.join(f'{k}: {n}' for k,n in sizes.items()))
-    r=a.rfm(x); seg=r.groupby('segment').agg(customers=('customer_id','size'),avg_revenue=('monetary','mean')).reset_index(); chart(px.bar(seg,x='segment',y='customers',title='Rule-based RFM segments',color_discrete_sequence=['#865aa7'])); table(seg)
+    r=a.rfm(x,cutoff); seg=r.groupby('segment').agg(customers=('customer_id','size'),avg_revenue=('monetary','mean')).reset_index(); chart(px.bar(seg,x='segment',y='customers',title='Rule-based RFM segments',color_discrete_sequence=['#865aa7'])); table(seg)
     st.download_button('Download cohort analysis',matrix.to_csv(),'retention.csv','text/csv')
 elif page=='Growth experiments':
+    if custom: st.info('Experiment analysis is available in demo mode only. An uploaded session CSV does not establish random assignment or a valid experiment design.'); st.stop()
     st.caption('All enrolled markets combined. One randomized first session per customer, June to October 2025. Treatment simulates a simplified checkout. Primary outcome: purchase per assigned session. Guardrail: contribution per assigned session.')
     g,s=a.experiment(d); metrics([('Conversion lift',f'{s["lift_pp"]:+.2f} pp'),('95% confidence interval',f'{s["ci_low_pp"]:.2f} to {s["ci_high_pp"]:.2f} pp'),('Two-sided p-value',f'{s["p_value"]:.4f}')]); table(g); chart(px.bar(g,x='arm',y='conversion_pct',text_auto='.2f',color_discrete_sequence=['#865aa7']))
     metrics([('Sample ratio check p',f'{s["srm_p"]:.3f}'),('Contribution lift / session',f'INR {s["contribution_delta"]:+.2f}'),('Contribution p-value',f'{s["contribution_p"]:.4f}')]); st.info('In the synthetic experiment, treatment improves conversion and contribution. Recommend a real randomized replication with pre-registered success metrics, refund and delivery guardrails before rollout. Synthetic evidence is not evidence of real business impact.')
 elif page=='Regional & category playbook':
     r=a.regional(d); table(r); chart(px.bar(r,x='city',y='conversion_pct',title='Regional purchase conversion',color_discrete_sequence=['#865aa7']))
     c=a.category(d); chart(px.bar(c,x='category',y='availability_pct',color='city',barmode='group',title='Category availability at session level')); table(c)
-    st.subheader('Proposed next tests by market'); st.caption('Hypotheses based on synthetic diagnostics, not validated causal recommendations.')
+    st.subheader('Proposed next tests by market'); st.caption('Hypotheses based on observed diagnostics, not validated causal recommendations.')
     actions={'Bengaluru':'Test product discovery and personalized recommendations; monitor product-view-to-cart rate.','Hyderabad':'Test category merchandising and repeat-purchase reminders; monitor contribution and retention.','Chennai':'Test checkout entry UX; monitor cart-to-checkout rate.','Kochi':'Improve skincare availability; test in-stock recommendations and monitor cart conversion.','Kolkata':'Test checkout completion and makeup availability; monitor purchase conversion and contribution.'}
-    for city,action in actions.items(): st.markdown(f'**{city}:** {action}')
+    if custom:
+        for row in r.itertuples():
+            st.write(f'{row.city}: investigate {row.lowest_availability_category} availability ({row.availability_pct:.1f}%) and review {row.weakest_relative_stage.lower()}.')
+    else:
+        for city,action in actions.items(): st.markdown(f'**{city}:** {action}')
     st.download_button('Download regional diagnostics',r.to_csv(index=False),'regional.csv','text/csv')
     st.subheader('Scenario: improve one funnel stage'); city=st.selectbox('Market',sorted(d.city.unique())); x=d[d.city==city]; f=a.funnel(x); stages=f.stage.iloc[1:].tolist(); stage=st.selectbox('Stage to improve',stages,index=1); lift=st.slider('Absolute stage conversion improvement (percentage points)',0.,15.,3.,.5); rates=f.step_conversion_pct.iloc[1:].to_numpy()/100; idx=stages.index(stage); rates[idx]=min(1,rates[idx]+lift/100); import numpy as np
+    if not np.isfinite(rates).all() or not x.purchase.any(): st.info('Scenario unavailable: selected market needs purchases and observed traffic at every funnel stage.'); st.stop()
     orders=len(x)*np.prod(rates); delta=orders-x.purchase.sum(); aov=x.revenue.sum()/x.purchase.sum(); metrics([('Incremental expected purchases',f'{delta:,.1f}'),('Incremental expected revenue',f'INR {delta*aov:,.0f}')]); st.caption('Illustrative scenario with unchanged traffic, downstream rates, order value and supply; not a forecast or causal estimate.')
 else:
-    st.markdown('**Source:** reproducible synthetic 2025 session records. One row per session, at most one purchase. Market assigned per customer. No real company data. SQL aggregation uses SQLite; Python/Pandas, SciPy and Plotly power the analysis.')
-    st.markdown('**Definitions:** Conversion = purchases / sessions. Revenue is simulated sales before refunds (refunds not simulated). Contribution = revenue minus simulated variable product and fulfillment costs, before marketing. CAC = simulated paid-channel spend / first-touch observed buyers; ROAS = session-channel revenue / spend. Unpaid media cost is not total marketing cost. First observed purchase is not guaranteed lifetime first purchase.')
-    st.markdown('**Limitations:** No real-world benchmarking, actual cost attribution, returns, long-term LTV or real experimentation. Calendar cohorts are descriptive, and December is the final observed month. The simulator holds other funnel rates fixed. No live Purplle data or integration.')
-    table(a.validate(d)); st.download_button('Download synthetic session data',d.to_csv(index=False),'sessions.csv','text/csv')
+    st.markdown('**Source:** '+('User-uploaded session records. ' if custom else 'Reproducible synthetic 2025 session records. ')+'One row per session, at most one purchase; one market per customer. Python/Pandas, SciPy and Plotly power the analysis.')
+    st.markdown('**Definitions:** Conversion = purchases / sessions. Revenue uses provided sales amounts; refunds are not modeled separately. Contribution = revenue minus provided variable costs, before marketing. CAC = paid-channel spend / first-touch observed buyers; ROAS = session-channel revenue / spend. Unpaid media cost is not total marketing cost. First observed purchase is not guaranteed lifetime first purchase.')
+    st.markdown('**Limitations:** No real-world benchmarking, actual cost attribution, returns, long-term LTV or real experimentation. Calendar cohorts are descriptive and censored at the dataset cutoff. The simulator holds other funnel rates fixed. No live Purplle data or integration.')
+    table(a.validate(d)); st.download_button('Download validated session data',d.to_csv(index=False),'sessions.csv','text/csv')
 
-st.markdown('<div class="gp-footer">GrowthPulse · Independent portfolio by Garema Dogra · Synthetic data; no Purplle affiliation.</div>',unsafe_allow_html=True)
+st.markdown('<div class="gp-footer">GrowthPulse · Independent portfolio by Garema Dogra · Demo uses synthetic data; no Purplle affiliation.</div>',unsafe_allow_html=True)

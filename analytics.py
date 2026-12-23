@@ -40,24 +40,24 @@ def acquisition(d):
     g['session_roas']=g.session_revenue.div(g.spend.replace(0,np.nan))
     return g.reset_index()
 
-def retention(d):
+def retention(d, cutoff=CUTOFF):
     f=first_orders(d); o=d[d.purchase][['customer_id','date']].merge(f[['customer_id','first_order']],on='customer_id')
     o['cohort']=o.first_order.dt.to_period('M'); o['age']=(o.date.dt.year-o.first_order.dt.year)*12+o.date.dt.month-o.first_order.dt.month
     size=f.groupby(f.first_order.dt.to_period('M')).size(); counts=o.groupby(['cohort','age']).customer_id.nunique().unstack(fill_value=0).reindex(index=size.index,columns=range(12),fill_value=0)
     result=counts.div(size,axis=0)*100
     for month in result.index:
         for age in result.columns:
-            if month+age>CUTOFF.to_period('M'): result.loc[month,age]=np.nan
+            if month+age>cutoff.to_period('M'): result.loc[month,age]=np.nan
     result.index=result.index.astype(str); result.columns=[f'M{x}' for x in result.columns]; return result,size
 
-def value90(d):
-    f=first_orders(d); f=f[f.first_order+pd.Timedelta(days=89)<=CUTOFF]
+def value90(d, cutoff=CUTOFF):
+    f=first_orders(d); f=f[f.first_order+pd.Timedelta(days=89)<=cutoff]
     o=d[d.purchase].merge(f[['customer_id','first_order']],on='customer_id'); o=o[(o.date-o.first_order).dt.days.between(0,89)].copy(); o['margin']=o.revenue-o.variable_cost
     g=o.groupby('customer_id').agg(orders=('session_id','size'),revenue=('revenue','sum'),contribution=('margin','sum')).join(f.set_index('customer_id')[['city']]); g['repeat']=g.orders>1
     return g.reset_index()
 
-def rfm(d):
-    o=d[d.purchase].groupby('customer_id').agg(last_order=('date','max'),frequency=('session_id','size'),monetary=('revenue','sum')); o['recency']=(CUTOFF-o.last_order).dt.days
+def rfm(d, cutoff=CUTOFF):
+    o=d[d.purchase].groupby('customer_id').agg(last_order=('date','max'),frequency=('session_id','size'),monetary=('revenue','sum')); o['recency']=(cutoff-o.last_order).dt.days
     o['segment']=np.select([(o.recency<=60)&(o.frequency>=3),(o.recency<=60)&(o.frequency==1),(o.recency>90)&(o.frequency>=2),o.recency>90],['Loyal active','Recent first-time','Lapsed repeat','Lapsed one-time'],default='Developing'); return o.reset_index()
 
 def experiment(d):
